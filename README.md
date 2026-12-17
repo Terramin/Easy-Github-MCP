@@ -20,6 +20,8 @@ Two roles from one binary:
   allowlist and limits;
 - `github-mcp serve` - the MCP server on stdin/stdout (what a client starts; `connect` registers
   it with `serve`);
+- `github-mcp tray` - a notification-area icon (Windows) with "Open TUI" and "Quit" - the TUI's
+  Settings can start it detached, so it outlives the terminal;
 - `github-mcp connect` / `github-mcp disconnect` - register this binary in OpenCode's global
   config, or take it out again (the TUI's `c` key does the same).
 
@@ -35,7 +37,8 @@ github-mcp
 | Permissions | Tools grouped by category (Account, Reading, Pull requests, Issues, Releases, Repository admin, Git); Space toggles a tool or a whole category, `m` cycles modes |
 | Repos | The allowlist the agent may touch (empty = all); `a` adds, `d` removes |
 | Activity | The audit tail: every allowed, denied and failed call |
-| Settings | Mode, rate limit, confirmation (`x`), permission requests (`p`), TOTP key (`k`/`d`), OpenCode connect (`c`), token change (`t`), sign-out (`l`), refresh (`r`) |
+| Running | The other github-mcp processes (MCP servers, TUIs, trays) - `k` stops the selected one, even a detached daemon |
+| Settings | Mode, rate limit, confirmation (`x`), permission requests (`p`), TOTP key (`k`/`d`), OpenCode connect (`c`), tray (`y`), token change (`t`), sign-out (`l`), refresh (`r`) |
 
 Modes are presets over the tool list:
 

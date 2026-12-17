@@ -15,6 +15,7 @@ use crate::audit::{self, AuditEntry};
 use crate::config::{self, Category, Config, Mode, Tier, TOOLS};
 use crate::github;
 use crate::opencode::{self, Connection};
+use crate::processes;
 
 // The app's own palette (see the hibiki renderer's globals.css), so the TUI reads as part of it.
 const ACCENT: Color = Color::Rgb(244, 114, 182);
@@ -33,11 +34,12 @@ enum Tab {
     Permissions,
     Repos,
     Activity,
+    Running,
     Settings,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [Tab::Dashboard, Tab::Permissions, Tab::Repos, Tab::Activity, Tab::Settings];
+    const ALL: [Tab; 6] = [Tab::Dashboard, Tab::Permissions, Tab::Repos, Tab::Activity, Tab::Running, Tab::Settings];
 
     fn title(self) -> &'static str {
         match self {
@@ -45,6 +47,7 @@ impl Tab {
             Tab::Permissions => "Permissions",
             Tab::Repos => "Repos",
             Tab::Activity => "Activity",
+            Tab::Running => "Running",
             Tab::Settings => "Settings",
         }
     }
@@ -95,6 +98,9 @@ struct App {
     input: Option<InputField>,
     activity: Vec<AuditEntry>,
     activity_at: Instant,
+    /// The other github-mcp processes, for the Running tab.
+    instances: Vec<processes::Instance>,
+    instances_at: Instant,
     /// A server waiting for a two-factor code (see otp).
     otp: Option<crate::otp::Request>,
     /// The stored TOTP secret, if any - then the code for a waiting call is generated here.
@@ -123,6 +129,8 @@ impl App {
             input: None,
             activity: audit::tail(200),
             activity_at: Instant::now(),
+            instances: Vec::new(),
+            instances_at: Instant::now(),
             otp: None,
             totp: crate::totp::stored(),
             status: String::new(),
@@ -164,6 +172,7 @@ impl App {
         match self.tab {
             Tab::Permissions => permission_rows().len(),
             Tab::Repos => self.config.allowed_repos.len(),
+            Tab::Running => self.instances.len(),
             _ => 0,
         }
     }
@@ -180,6 +189,49 @@ impl App {
     fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.selected = 0;
+        if tab == Tab::Running {
+            self.refresh_instances();
+        }
+    }
+
+    /// The other github-mcp processes (MCP servers a client started, other TUIs, trays).
+    fn refresh_instances(&mut self) {
+        self.instances = processes::instances();
+        self.selected = self.selected.min(self.instances.len().saturating_sub(1));
+        self.instances_at = Instant::now();
+    }
+
+    fn stop_instance(&mut self) {
+        let Some(instance) = self.instances.get(self.selected) else { return };
+        if instance.is_self {
+            self.status = "that is this TUI - press q to quit it".into();
+            return;
+        }
+        self.status = match processes::stop(instance.pid) {
+            Ok(message) => message,
+            Err(error) => error,
+        };
+        self.refresh_instances();
+    }
+
+    /// A tray icon detached from this terminal: it outlives the TUI.
+    fn start_tray(&mut self) {
+        let exe = std::env::current_exe().unwrap_or_default();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            self.status = match std::process::Command::new(exe).arg("tray").creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW).spawn() {
+                Ok(_) => "tray icon started - it keeps running after this TUI closes".into(),
+                Err(error) => format!("could not start the tray: {error}"),
+            };
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = exe;
+            self.status = "the tray is a Windows feature".into();
+        }
     }
 
     fn save(&mut self) {
@@ -421,6 +473,9 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
             app.activity = audit::tail(200);
             app.activity_at = Instant::now();
         }
+        if app.tab == Tab::Running && app.instances_at.elapsed() >= Duration::from_secs(1) {
+            app.refresh_instances();
+        }
     }
     Ok(())
 }
@@ -435,14 +490,17 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => app.quit = true,
         KeyCode::Tab => next_tab(app, 1),
         KeyCode::BackTab => next_tab(app, -1),
-        KeyCode::Char(digit @ '1'..='5') => app.set_tab(Tab::ALL[digit as usize - '1' as usize]),
+        KeyCode::Char(digit @ '1'..='6') => app.set_tab(Tab::ALL[digit as usize - '1' as usize]),
         KeyCode::Up => app.move_selection(-1),
         KeyCode::Down => app.move_selection(1),
         KeyCode::Enter | KeyCode::Char(' ') => match app.tab {
             Tab::Permissions => app.toggle_permission(),
             Tab::Repos => app.input = Some(InputField { kind: InputKind::Repo, text: String::new() }),
+            Tab::Running => app.stop_instance(),
             _ => {}
         },
+        KeyCode::Char('k') if app.tab == Tab::Running => app.stop_instance(),
+        KeyCode::Char('y') if app.tab == Tab::Settings => app.start_tray(),
         KeyCode::Char('o') if app.otp.is_some() && app.input.is_none() => {
             app.input = Some(InputField { kind: InputKind::Otp, text: String::new() });
         }
@@ -521,6 +579,7 @@ fn draw(frame: &mut Frame, app: &App) {
         Tab::Permissions => draw_permissions(frame, app, body),
         Tab::Repos => draw_repos(frame, app, body),
         Tab::Activity => draw_activity(frame, app, body),
+        Tab::Running => draw_running(frame, app, body),
         Tab::Settings => draw_settings(frame, app, body),
     }
     draw_footer(frame, app, footer);
@@ -734,6 +793,44 @@ fn draw_activity(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn draw_running(frame: &mut Frame, app: &App, area: Rect) {
+    let block = panel("Running - other github-mcp processes (k stops the selected one)");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if app.instances.is_empty() {
+        let empty = Paragraph::new(Span::styled("No other github-mcp processes are running.", Style::default().fg(MUTED)))
+            .alignment(ratatui::layout::Alignment::Center);
+        frame.render_widget(empty, inner);
+        return;
+    }
+    let items: Vec<ListItem> = app
+        .instances
+        .iter()
+        .map(|instance| {
+            let kind = if instance.is_self {
+                "tui (this)"
+            } else if instance.command.contains("serve") {
+                "mcp server"
+            } else if instance.command.contains("tray") {
+                "tray"
+            } else {
+                "tui"
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {:>7} ", instance.pid), Style::default().fg(READ).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{:<11}", kind), Style::default().fg(ACCENT)),
+                Span::styled(format!("{}  ", instance.started), Style::default().fg(MUTED)),
+                Span::styled(instance.command.clone(), Style::default().fg(MUTED)),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .highlight_style(Style::default().bg(Color::Rgb(39, 39, 45)).add_modifier(Modifier::BOLD))
+        .highlight_symbol(">");
+    let mut state = ListState::default().with_selected(Some(app.selected));
+    frame.render_stateful_widget(list, inner, &mut state);
+}
+
 fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let block = panel("Settings");
     let inner = block.inner(area);
@@ -779,6 +876,12 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             label("github MCP"),
             Span::styled(connection, Style::default().fg(connection_color)),
             Span::styled(format!("   {action}"), Style::default().fg(MUTED)),
+        ]),
+        Line::from(vec![
+            Span::raw("  "),
+            label("Tray"),
+            Span::styled("y", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(" puts an icon in the notification area (keeps running after quit)", Style::default().fg(MUTED)),
         ]),
         Line::from(""),
         section("Sign-in"),
@@ -845,7 +948,8 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Tab::Permissions => hint(&[("Up/Down", "select"), ("Space", "toggle"), ("m", "mode"), ("q", "quit")]),
             Tab::Repos => hint(&[("Up/Down", "select"), ("a", "add"), ("d", "remove"), ("q", "quit")]),
             Tab::Activity => hint(&[("Tab", "tabs"), ("q", "quit")]),
-            Tab::Settings => hint(&[("m", "mode"), ("+/-", "limit"), ("x", "confirm"), ("p", "requests"), ("k", "totp"), ("t", "token"), ("l", "sign out"), ("c", "opencode"), ("q", "quit")]),
+            Tab::Running => hint(&[("k", "stop"), ("Tab", "tabs"), ("q", "quit")]),
+            Tab::Settings => hint(&[("m", "mode"), ("+/-", "limit"), ("x", "confirm"), ("p", "requests"), ("k", "totp"), ("y", "tray"), ("t", "token"), ("l", "sign out"), ("c", "opencode"), ("q", "quit")]),
         }
     };
     let lines = vec![line, Line::from(Span::styled(app.status.clone(), Style::default().fg(ACCENT)))];
@@ -871,6 +975,8 @@ mod tests {
             input: None,
             activity: Vec::new(),
             activity_at: Instant::now(),
+            instances: Vec::new(),
+            instances_at: Instant::now(),
             otp: None,
             totp: None,
             status: String::new(),
@@ -911,6 +1017,9 @@ mod tests {
 
         let activity = rendered(&app_on(Tab::Activity, Mode::Standard));
         assert!(activity.contains("Nothing yet"));
+
+        let running = rendered(&app_on(Tab::Running, Mode::Standard));
+        assert!(running.contains("No other github-mcp processes"));
 
         let settings = rendered(&app_on(Tab::Settings, Mode::Standard));
         assert!(settings.contains("Rate limit"));

@@ -1,6 +1,6 @@
 [package]
 name = "github-mcp"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "A stdio MCP server that lets an agent drive GitHub: push branches and open pull requests."
 license = "GPL-3.0-only"
@@ -13,4 +13,9 @@ keyring = "4.2.0"
 ratatui = "0.30.2"
 serde_json = "1"
 sha1 = "0.11.0"
+sysinfo = "0.40.5"
+tray-icon = "0.28.0"
 ureq = { version = "2", features = ["json"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }

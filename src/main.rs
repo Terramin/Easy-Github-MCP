@@ -10,7 +10,9 @@ mod github;
 mod mcp;
 mod opencode;
 mod otp;
+mod processes;
 mod totp;
+mod tray;
 mod tui;
 
 fn main() {
@@ -24,6 +26,12 @@ fn main() {
             }
         }
         Some("serve") => mcp::serve(),
+        Some("tray") => {
+            if let Err(message) = tray::run() {
+                eprintln!("{message}");
+                std::process::exit(1);
+            }
+        }
         Some(command @ ("connect" | "disconnect")) => {
             let result = if command == "connect" {
                 opencode::connect(&std::env::current_exe().unwrap_or_default())
@@ -39,7 +47,7 @@ fn main() {
             }
         }
         Some(other) => {
-            eprintln!("unknown command: {other}\nusage: github-mcp [tui|serve|connect|disconnect] (no argument opens the TUI)");
+            eprintln!("unknown command: {other}\nusage: github-mcp [tui|serve|tray|connect|disconnect] (no argument opens the TUI)");
             std::process::exit(2);
         }
     }
