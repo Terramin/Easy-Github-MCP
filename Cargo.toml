@@ -14,8 +14,12 @@ ratatui = "0.30.2"
 serde_json = "1"
 sha1 = "0.11.0"
 sysinfo = "0.40.5"
-tray-icon = "0.28.0"
 ureq = { version = "2", features = ["json"] }
 
 [target.'cfg(windows)'.dependencies]
+tray-icon = "0.28"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+
+# The ksni backend talks D-Bus directly: no GTK to install for a tray icon.
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
