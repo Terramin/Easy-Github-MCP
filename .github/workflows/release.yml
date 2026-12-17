@@ -21,18 +21,22 @@ jobs:
 
   build:
     needs: release
-    name: ${{ matrix.asset }}
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: windows-latest
+          - name: Windows x86_64
+            runner: windows-latest
             asset: github-mcp-windows-x86_64.zip
-          - runner: windows-11-arm
+          - name: Windows arm64
+            runner: windows-11-arm
             asset: github-mcp-windows-aarch64.zip
-          - runner: ubuntu-latest
+          - name: Linux x86_64
+            runner: ubuntu-latest
             asset: github-mcp-linux-x86_64.tar.gz
-          - runner: ubuntu-24.04-arm
+          - name: Linux arm64
+            runner: ubuntu-24.04-arm
             asset: github-mcp-linux-aarch64.tar.gz
     runs-on: ${{ matrix.runner }}
     steps:
