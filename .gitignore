@@ -1,0 +1,7 @@
+/target
+
+# The preview HTML the README screenshot is rendered from: generated, the image is what counts.
+docs/preview.html
+
+# Local scratch
+*.log
