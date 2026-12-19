@@ -109,6 +109,30 @@ pub fn api(token: &str, method: &str, path: &str, payload: Option<Value>) -> Res
     with_retries(|otp| perform(token, method, &format!("https://api.github.com{path}"), payload.clone().map(Body::Json), otp))
 }
 
+/// A REST call whose answer is plain text (job logs), not JSON. The log download redirects to a
+/// signed storage URL, which must not receive our Authorization header, so it is never forwarded.
+pub fn api_text(token: &str, path: &str) -> Result<String, String> {
+    let url = format!("https://api.github.com{path}");
+    let agent = ureq::AgentBuilder::new()
+        .user_agent(concat!("github-mcp/", env!("CARGO_PKG_VERSION")))
+        .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
+        .build();
+    let outcome = agent
+        .get(&url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Accept", "application/vnd.github+json")
+        .set("X-GitHub-Api-Version", "2022-11-28")
+        .call();
+    match outcome {
+        Ok(response) => response.into_string().map_err(|error| format!("GitHub reply unreadable: {error}")),
+        Err(ureq::Error::Status(code, response)) => {
+            let body = response.into_string().unwrap_or_default().replace(token, "***");
+            Err(format!("GitHub API {code}: {}", body.chars().take(300).collect::<String>()))
+        }
+        Err(ureq::Error::Transport(error)) => Err(format!("GitHub unreachable: {error}")),
+    }
+}
+
 fn backoff(attempt: u32) -> Duration {
     Duration::from_millis(400 * 2u64.pow(attempt.saturating_sub(1)))
 }

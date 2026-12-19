@@ -388,6 +388,56 @@ fn schema(name: &str) -> Value {
             },
             "required": ["owner", "repo", "topics"]
         }),
+        "github_list_workflows" | "github_list_artifacts" => json!({
+            "type": "object",
+            "properties": {
+                "owner": { "type": "string" },
+                "repo": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Items per page. Defaults to 30." },
+                "page": { "type": "integer", "minimum": 1, "description": "1-based page. Defaults to 1." }
+            },
+            "required": ["owner", "repo"]
+        }),
+        "github_get_workflow_run" | "github_cancel_workflow_run" => json!({
+            "type": "object",
+            "properties": {
+                "owner": { "type": "string" },
+                "repo": { "type": "string" },
+                "run_id": { "type": "integer", "description": "Workflow run id (from github_list_workflow_runs)." }
+            },
+            "required": ["owner", "repo", "run_id"]
+        }),
+        "github_get_job_logs" => json!({
+            "type": "object",
+            "properties": {
+                "owner": { "type": "string" },
+                "repo": { "type": "string" },
+                "job_id": { "type": "integer", "description": "Job id (from github_get_workflow_run)." },
+                "lines": { "type": "integer", "minimum": 10, "maximum": 2000, "description": "How many of the last log lines to return. Defaults to 200." }
+            },
+            "required": ["owner", "repo", "job_id"]
+        }),
+        "github_trigger_workflow" => json!({
+            "type": "object",
+            "properties": {
+                "owner": { "type": "string" },
+                "repo": { "type": "string" },
+                "workflow": { "type": "string", "description": "Workflow id or file name, e.g. release.yml." },
+                "ref": { "type": "string", "description": "Branch or tag to run it on." },
+                "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "workflow_dispatch inputs." }
+            },
+            "required": ["owner", "repo", "workflow", "ref"]
+        }),
+        "github_rerun_workflow" => json!({
+            "type": "object",
+            "properties": {
+                "owner": { "type": "string" },
+                "repo": { "type": "string" },
+                "run_id": { "type": "integer" },
+                "failed_only": { "type": "boolean", "description": "Rerun only the failed jobs." }
+            },
+            "required": ["owner", "repo", "run_id"]
+        }),
         _ => json!({ "type": "object", "properties": {} }),
     }
 }
@@ -407,7 +457,7 @@ fn output_schema(name: &str) -> Option<Value> {
             "properties": { "ok": { "type": "boolean" }, "output": { "type": "string" } },
             "required": ["ok", "output"]
         }),
-        "github_list_pull_requests" | "github_list_issues" | "github_list_branches" | "github_list_workflow_runs" | "github_search_code" => json!({
+        "github_list_pull_requests" | "github_list_issues" | "github_list_branches" | "github_list_workflow_runs" | "github_search_code" | "github_list_workflows" | "github_list_artifacts" => json!({
             "type": "object",
             "properties": {
                 "items": { "type": "array", "items": { "type": "object" } },
@@ -488,6 +538,48 @@ fn output_schema(name: &str) -> Option<Value> {
             "type": "object",
             "properties": { "deleted": { "type": "boolean" } },
             "required": ["deleted"]
+        }),
+        "github_get_workflow_run" => json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer" },
+                "name": { "type": "string" },
+                "status": { "type": "string" },
+                "conclusion": { "type": ["string", "null"] },
+                "url": { "type": "string" },
+                "jobs": { "type": "array", "items": { "type": "object" } }
+            },
+            "required": ["id", "status", "url"]
+        }),
+        "github_get_job_logs" => json!({
+            "type": "object",
+            "properties": {
+                "job_id": { "type": "integer" },
+                "tail": { "type": "string" }
+            },
+            "required": ["job_id", "tail"]
+        }),
+        "github_trigger_workflow" => json!({
+            "type": "object",
+            "properties": {
+                "dispatched": { "type": "boolean" },
+                "workflow": { "type": "string" },
+                "ref": { "type": "string" }
+            },
+            "required": ["dispatched"]
+        }),
+        "github_rerun_workflow" => json!({
+            "type": "object",
+            "properties": {
+                "rerun": { "type": "boolean" },
+                "failed_only": { "type": "boolean" }
+            },
+            "required": ["rerun"]
+        }),
+        "github_cancel_workflow_run" => json!({
+            "type": "object",
+            "properties": { "cancelled": { "type": "boolean" } },
+            "required": ["cancelled"]
         }),
         _ => return None,
     };
@@ -838,6 +930,13 @@ fn execute(name: &str, args: &Value) -> Result<ToolOutput, String> {
         "github_update_repository" => update_repository(args),
         "github_set_repository_topics" => set_repository_topics(args),
         "github_delete_repository" => delete_repository(args),
+        "github_list_workflows" => list_workflows(args),
+        "github_get_workflow_run" => get_workflow_run(args),
+        "github_get_job_logs" => get_job_logs(args),
+        "github_list_artifacts" => list_artifacts(args),
+        "github_trigger_workflow" => trigger_workflow(args),
+        "github_rerun_workflow" => rerun_workflow(args),
+        "github_cancel_workflow_run" => cancel_workflow_run(args),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -1383,6 +1482,188 @@ fn delete_repository(args: &Value) -> Result<ToolOutput, String> {
     Ok(ToolOutput {
         text: format!("deleted repository {owner}/{repo}"),
         structured: Some(json!({ "deleted": true })),
+    })
+}
+
+fn list_workflows(args: &Value) -> Result<ToolOutput, String> {
+    let (owner, repo) = owner_repo(args)?;
+    let (limit, page) = page_args(args);
+    let token = github::token()?;
+    let value = github::api(&token, "GET", &format!("/repos/{owner}/{repo}/actions/workflows?per_page={limit}&page={page}"), None)?;
+    let items: Vec<Value> = value
+        .get("workflows")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|workflow| {
+            json!({
+                "id": workflow.get("id"),
+                "name": workflow.get("name"),
+                "state": workflow.get("state"),
+                "path": workflow.get("path"),
+            })
+        })
+        .collect();
+    let text = if items.is_empty() {
+        "no workflows".to_string()
+    } else {
+        items
+            .iter()
+            .map(|workflow| {
+                format!(
+                    "{} {} [{}] {}",
+                    workflow["id"].as_u64().unwrap_or(0),
+                    workflow["name"].as_str().unwrap_or(""),
+                    workflow["state"].as_str().unwrap_or(""),
+                    workflow["path"].as_str().unwrap_or(""),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Ok(ToolOutput { text, structured: Some(json!({ "items": items, "page": page, "limit": limit })) })
+}
+
+fn get_workflow_run(args: &Value) -> Result<ToolOutput, String> {
+    let (owner, repo) = owner_repo(args)?;
+    let run_id = number(args, "run_id")?;
+    let token = github::token()?;
+    let run = github::api(&token, "GET", &format!("/repos/{owner}/{repo}/actions/runs/{run_id}"), None)?;
+    let jobs_value = github::api(&token, "GET", &format!("/repos/{owner}/{repo}/actions/runs/{run_id}/jobs?per_page=100"), None)?;
+    let jobs: Vec<Value> = jobs_value
+        .get("jobs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|job| {
+            json!({
+                "id": job.get("id"),
+                "name": job.get("name"),
+                "status": job.get("status"),
+                "conclusion": job.get("conclusion"),
+            })
+        })
+        .collect();
+    let text = |key: &str| run.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let conclusion = text("conclusion");
+    let mut body = format!(
+        "#{run_id} {} [{}{}] on {}\n{}",
+        text("name"),
+        text("status"),
+        if conclusion.is_empty() { String::new() } else { format!("/{conclusion}") },
+        text("head_branch"),
+        text("html_url"),
+    );
+    for job in &jobs {
+        body.push_str(&format!(
+            "\n  {} {:<40} {}",
+            job["id"].as_u64().unwrap_or(0),
+            job["name"].as_str().unwrap_or(""),
+            job["conclusion"].as_str().or_else(|| job["status"].as_str()).unwrap_or(""),
+        ));
+    }
+    Ok(ToolOutput {
+        text: body,
+        structured: Some(json!({ "id": run_id, "name": text("name"), "status": text("status"), "conclusion": run.get("conclusion"), "url": text("html_url"), "jobs": jobs })),
+    })
+}
+
+fn get_job_logs(args: &Value) -> Result<ToolOutput, String> {
+    let (owner, repo) = owner_repo(args)?;
+    let job_id = number(args, "job_id")?;
+    let wanted = args.get("lines").and_then(Value::as_u64).unwrap_or(200).clamp(10, 2000) as usize;
+    let token = github::token()?;
+    let log = github::api_text(&token, &format!("/repos/{owner}/{repo}/actions/jobs/{job_id}/logs"))?;
+    let all: Vec<&str> = log.lines().collect();
+    let tail = all[all.len().saturating_sub(wanted)..].join("\n");
+    Ok(ToolOutput {
+        text: format!("job {job_id}: last {} of {} lines\n{tail}", all.len().min(wanted), all.len()),
+        structured: Some(json!({ "job_id": job_id, "tail": tail })),
+    })
+}
+
+fn list_artifacts(args: &Value) -> Result<ToolOutput, String> {
+    let (owner, repo) = owner_repo(args)?;
+    let (limit, page) = page_args(args);
+    let token = github::token()?;
+    let value = github::api(&token, "GET", &format!("/repos/{owner}/{repo}/actions/artifacts?per_page={limit}&page={page}"), None)?;
+    let items: Vec<Value> = value
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|artifact| {
+            json!({
+                "id": artifact.get("id"),
+                "name": artifact.get("name"),
+                "size": artifact.get("size_in_bytes"),
+                "expired": artifact.get("expired"),
+                "url": artifact.get("archive_download_url"),
+            })
+        })
+        .collect();
+    let text = if items.is_empty() {
+        "no artifacts".to_string()
+    } else {
+        items
+            .iter()
+            .map(|artifact| {
+                format!(
+                    "{} {} ({} KB){}",
+                    artifact["id"].as_u64().unwrap_or(0),
+                    artifact["name"].as_str().unwrap_or(""),
+                    artifact["size"].as_u64().unwrap_or(0) / 1024,
+                    if artifact["expired"].as_bool().unwrap_or(false) { " expired" } else { "" },
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let total = value.get("total_count").and_then(Value::as_u64).unwrap_or(0);
+    Ok(ToolOutput { text, structured: Some(json!({ "items": items, "total": total, "page": page, "limit": limit })) })
+}
+
+fn trigger_workflow(args: &Value) -> Result<ToolOutput, String> {
+    let (owner, repo) = owner_repo(args)?;
+    let workflow = arg(args, "workflow")?;
+    let reference = arg(args, "ref")?;
+    let mut payload = json!({ "ref": reference });
+    if let Some(inputs) = args.get("inputs").and_then(Value::as_object) {
+        payload["inputs"] = json!(inputs);
+    }
+    let token = github::token()?;
+    // The workflow must allow workflow_dispatch; GitHub refuses otherwise.
+    github::api(&token, "POST", &format!("/repos/{owner}/{repo}/actions/workflows/{}/dispatches", github::encode(workflow)), Some(payload))?;
+    Ok(ToolOutput {
+        text: format!("dispatched {workflow} on {reference}"),
+        structured: Some(json!({ "dispatched": true, "workflow": workflow, "ref": reference })),
+    })
+}
+
+fn rerun_workflow(args: &Value) -> Result<ToolOutput, String> {
+    let (owner, repo) = owner_repo(args)?;
+    let run_id = number(args, "run_id")?;
+    let failed_only = args.get("failed_only").and_then(Value::as_bool).unwrap_or(false);
+    let token = github::token()?;
+    let action = if failed_only { "rerun-failed-jobs" } else { "rerun" };
+    github::api(&token, "POST", &format!("/repos/{owner}/{repo}/actions/runs/{run_id}/{action}"), None)?;
+    Ok(ToolOutput {
+        text: format!("rerun requested for {run_id}{}", if failed_only { " (failed jobs only)" } else { "" }),
+        structured: Some(json!({ "rerun": true, "failed_only": failed_only })),
+    })
+}
+
+fn cancel_workflow_run(args: &Value) -> Result<ToolOutput, String> {
+    let (owner, repo) = owner_repo(args)?;
+    let run_id = number(args, "run_id")?;
+    let token = github::token()?;
+    github::api(&token, "POST", &format!("/repos/{owner}/{repo}/actions/runs/{run_id}/cancel"), None)?;
+    Ok(ToolOutput {
+        text: format!("cancellation requested for {run_id}"),
+        structured: Some(json!({ "cancelled": true })),
     })
 }
 

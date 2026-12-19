@@ -86,6 +86,15 @@ struct InputField {
     text: String,
 }
 
+/// The About of one repository - description, homepage, topics - edited in place on the Repos tab.
+struct AboutEditor {
+    repo: String,
+    /// Description, homepage, topics (comma separated).
+    fields: [String; 3],
+    active: usize,
+    loading: bool,
+}
+
 struct App {
     tab: Tab,
     config: Config,
@@ -101,10 +110,13 @@ struct App {
     /// The other github-mcp processes, for the Running tab.
     instances: Vec<processes::Instance>,
     instances_at: Instant,
+    /// The repository About being edited (Repos tab), and the load in flight.
+    about: Option<AboutEditor>,
+    about_rx: Option<Receiver<Result<[String; 3], String>>>,
     /// A server waiting for a two-factor code (see otp).
     otp: Option<crate::otp::Request>,
-    /// The stored TOTP secret, if any - then the code for a waiting call is generated here.
-    totp: Option<String>,
+    /// The stored TOTP key, if any - then the code for a waiting call is generated here.
+    totp: Option<crate::totp::Key>,
     status: String,
     quit: bool,
 }
@@ -131,6 +143,8 @@ impl App {
             activity_at: Instant::now(),
             instances: Vec::new(),
             instances_at: Instant::now(),
+            about: None,
+            about_rx: None,
             otp: None,
             totp: crate::totp::stored(),
             status: String::new(),
@@ -232,6 +246,74 @@ impl App {
             let _ = exe;
             self.status = "the tray is a Windows feature".into();
         }
+    }
+
+    /// Loads one repository's About for editing, from the Repos tab's selection.
+    fn start_about_editor(&mut self) {
+        let Some(repo) = self.config.allowed_repos.get(self.selected).cloned() else {
+            self.status = "add a repository first".into();
+            return;
+        };
+        let Some((owner, name)) = repo.split_once('/').map(|(owner, name)| (owner.to_string(), name.to_string())) else {
+            self.status = format!("{repo} is not owner/repo");
+            return;
+        };
+        self.about = Some(AboutEditor { repo, fields: std::array::from_fn(|_| String::new()), active: 0, loading: true });
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let token = github::token()?;
+                let value = github::api(&token, "GET", &format!("/repos/{owner}/{name}"), None)?;
+                let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+                let topics = value
+                    .get("topics")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join(", "))
+                    .unwrap_or_default();
+                Ok([text("description"), text("homepage"), topics])
+            })();
+            let _ = sender.send(result);
+        });
+        self.about_rx = Some(receiver);
+    }
+
+    fn poll_about(&mut self) {
+        let Some(receiver) = self.about_rx.take() else { return };
+        match receiver.try_recv() {
+            Ok(Ok(values)) => {
+                if let Some(about) = &mut self.about {
+                    about.fields = values;
+                    about.loading = false;
+                }
+            }
+            Ok(Err(error)) => {
+                self.status = error;
+                self.about = None;
+            }
+            Err(TryRecvError::Empty) => self.about_rx = Some(receiver),
+            Err(TryRecvError::Disconnected) => {}
+        }
+    }
+
+    /// Writes the edited About back: description and homepage on the repository, topics on
+    /// theirs (it is a separate endpoint).
+    fn save_about(&mut self) {
+        let Some(about) = self.about.take() else { return };
+        let Some((owner, name)) = about.repo.split_once('/').map(|(owner, name)| (owner.to_string(), name.to_string())) else { return };
+        let [description, homepage, topics] = about.fields;
+        let topics: Vec<String> = topics.split(',').map(str::trim).filter(|topic| !topic.is_empty()).map(str::to_string).collect();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let token = github::token()?;
+                github::api(&token, "PATCH", &format!("/repos/{owner}/{name}"), Some(serde_json::json!({ "description": description, "homepage": homepage })))?;
+                github::api(&token, "PUT", &format!("/repos/{owner}/{name}/topics"), Some(serde_json::json!({ "names": topics })))?;
+                Ok(format!("About of {owner}/{name} saved"))
+            })();
+            let _ = sender.send(result);
+        });
+        self.action_rx = Some(receiver);
+        self.status = "saving the About...".into();
     }
 
     fn save(&mut self) {
@@ -363,8 +445,8 @@ impl App {
             (Some(current), Some(request)) if current.id == request.id => {}
             (_, Some(request)) => {
                 self.otp = Some(request);
-                // Never steal keys from a field the user is already typing in; 'o' reopens it.
-                if self.input.is_none() {
+                // Never steal keys from a field (or the About editor) the user is in; 'o' reopens it.
+                if self.input.is_none() && self.about.is_none() {
                     self.input = Some(InputField { kind: InputKind::Otp, text: String::new() });
                 }
             }
@@ -381,7 +463,7 @@ impl App {
                 let typed = field.text.trim().to_string();
                 // An empty field means "use the saved TOTP key": one Enter answers the call.
                 let code = if typed.is_empty() {
-                    match self.totp.as_deref().map(|secret| crate::totp::code(secret, crate::totp::now())) {
+                    match self.totp.as_ref().map(|key| key.code(crate::totp::now())) {
                         Some(Ok(code)) => code,
                         Some(Err(error)) => {
                             self.status = error;
@@ -401,8 +483,8 @@ impl App {
                 }
             }
             InputKind::Totp => match crate::totp::store(&field.text) {
-                Ok(()) => {
-                    self.totp = crate::totp::stored();
+                Ok(key) => {
+                    self.totp = Some(key);
                     self.status = "TOTP key saved".into();
                 }
                 Err(error) => self.status = error,
@@ -450,8 +532,11 @@ impl App {
 
 pub fn run() -> Result<(), String> {
     let mut terminal = ratatui::try_init().map_err(|error| format!("could not start the terminal UI: {error}"))?;
+    // Bracketed paste hands a pasted URL or secret over as one event instead of a key storm.
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
     let mut app = App::new();
     let outcome = event_loop(&mut terminal, &mut app);
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
     ratatui::restore();
     outcome
 }
@@ -460,14 +545,15 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
     while !app.quit {
         terminal.draw(|frame| draw(frame, app)).map_err(|error| error.to_string())?;
         if event::poll(Duration::from_millis(150)).map_err(|error| error.to_string())? {
-            if let Event::Key(key) = event::read().map_err(|error| error.to_string())? {
-                if key.kind == KeyEventKind::Press {
-                    handle_key(app, key);
-                }
+            match event::read().map_err(|error| error.to_string())? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => handle_key(app, key),
+                Event::Paste(text) => handle_paste(app, &text),
+                _ => {}
             }
         }
         app.poll_account();
         app.poll_action();
+        app.poll_about();
         app.poll_otp();
         if app.tab == Tab::Activity && app.activity_at.elapsed() >= Duration::from_secs(1) {
             app.activity = audit::tail(200);
@@ -483,6 +569,11 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
 fn handle_key(app: &mut App, key: KeyEvent) {
     if app.input.is_some() {
         handle_input_key(app, key);
+        return;
+    }
+    // The About editor takes raw text (q is a letter there), so it sees keys before the shortcuts.
+    if app.about.is_some() {
+        handle_about_key(app, key);
         return;
     }
     match key.code {
@@ -507,7 +598,15 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('m') if matches!(app.tab, Tab::Permissions | Tab::Settings) => app.cycle_mode(),
         KeyCode::Char('c') if matches!(app.tab, Tab::Dashboard | Tab::Settings) => app.start_opencode_action(),
         KeyCode::Char('a') if app.tab == Tab::Repos => app.input = Some(InputField { kind: InputKind::Repo, text: String::new() }),
+        KeyCode::Char('e') if app.tab == Tab::Repos => app.start_about_editor(),
         KeyCode::Delete | KeyCode::Char('d') if app.tab == Tab::Repos => app.remove_repo(),
+        KeyCode::Delete | KeyCode::Char('d') if app.tab == Tab::Activity => {
+            app.status = match audit::clear() {
+                Ok(()) => "activity history cleared".into(),
+                Err(error) => error,
+            };
+            app.activity = audit::tail(200);
+        }
         KeyCode::Char('t') if app.tab == Tab::Settings => app.input = Some(InputField { kind: InputKind::Token, text: String::new() }),
         KeyCode::Char('l') if app.tab == Tab::Settings => app.logout(),
         KeyCode::Char('r') if matches!(app.tab, Tab::Dashboard | Tab::Settings) => app.refresh_account(),
@@ -568,6 +667,44 @@ fn handle_input_key(app: &mut App, key: KeyEvent) {
                 field.text.pop();
             }
         }
+    }
+}
+
+/// Pasted text goes into whatever field is open, exactly as if it was typed - the whole point
+/// for an otpauth URI, long enough that key-by-key entry would be a chore.
+fn handle_paste(app: &mut App, text: &str) {
+    if let Some(field) = &mut app.input {
+        field.text.push_str(text.trim());
+    } else if let Some(about) = &mut app.about {
+        about.fields[about.active].push_str(text.trim());
+    }
+}
+
+/// Keys inside the About editor: Tab/arrows switch field, Enter saves, Esc drops it.
+fn handle_about_key(app: &mut App, key: KeyEvent) {
+    if app.about.is_none() {
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => app.about = None,
+        KeyCode::Up | KeyCode::BackTab => {
+            let about = app.about.as_mut().expect("checked");
+            about.active = (about.active + 2) % 3;
+        }
+        KeyCode::Down | KeyCode::Tab => {
+            let about = app.about.as_mut().expect("checked");
+            about.active = (about.active + 1) % 3;
+        }
+        KeyCode::Backspace => {
+            let about = app.about.as_mut().expect("checked");
+            about.fields[about.active].pop();
+        }
+        KeyCode::Char(character) => {
+            let about = app.about.as_mut().expect("checked");
+            about.fields[about.active].push(character);
+        }
+        KeyCode::Enter => app.save_about(),
+        _ => {}
     }
 }
 
@@ -632,14 +769,27 @@ fn mode_chips(active: Mode) -> Vec<Span<'static>> {
     spans
 }
 
-fn connection_line(connection: &Connection) -> (String, Color) {
+/// The connection as (headline, detail, color). The detail holds what does not fit on the
+/// headline: a path, elided from the left because the file name is the part that matters.
+fn connection_line(connection: &Connection) -> (String, Option<String>, Color) {
     match connection {
-        Connection::Connected => ("connected".into(), OK),
-        Connection::Disabled => ("disabled in OpenCode's config".into(), WARN),
-        Connection::Absent => ("not connected".into(), MUTED),
-        Connection::Elsewhere(command) => (format!("connected elsewhere ({command})"), WARN),
-        Connection::Unknown(reason) => (format!("unknown ({reason})"), WARN),
+        Connection::Connected => ("connected".into(), None, OK),
+        Connection::Disabled => ("disabled in OpenCode's config".into(), None, WARN),
+        Connection::Absent => ("not connected".into(), None, MUTED),
+        Connection::Elsewhere(what) if what.contains(['\\', '/']) => ("connected to another build".into(), Some(elide_path(what)), WARN),
+        Connection::Elsewhere(what) => (what.clone(), None, WARN),
+        Connection::Unknown(reason) => ("unknown state".into(), Some(reason.clone()), WARN),
     }
+}
+
+/// Keeps the end of a path - the file name - and folds the rest away.
+fn elide_path(path: &str) -> String {
+    const KEEP: usize = 52;
+    let characters: Vec<char> = path.chars().collect();
+    if characters.len() <= KEEP {
+        return path.to_string();
+    }
+    format!("…{}", characters[characters.len() - KEEP..].iter().collect::<String>())
 }
 
 /// A row of `[key] label` hints for the footer.
@@ -657,12 +807,16 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
     let block = panel("Dashboard");
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let (connection, connection_color) = connection_line(&app.connection);
+    let (connection, connection_detail, connection_color) = connection_line(&app.connection);
     let key = |text: &'static str| Span::styled(format!("{text:<13}"), Style::default().fg(MUTED));
     let lines = vec![
         Line::from(vec![key("Account"), Span::styled(app.account.clone().unwrap_or_else(|| "checking...".into()), Style::default().fg(Color::Gray))]),
         Line::from(vec![key("Mode"), Span::styled(app.config.mode.to_string(), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))]),
-        Line::from(vec![key("OpenCode"), Span::styled(connection, Style::default().fg(connection_color))]),
+        Line::from(vec![
+            key("OpenCode"),
+            Span::styled(connection, Style::default().fg(connection_color)),
+            Span::styled(connection_detail.map(|detail| format!("  {detail}")).unwrap_or_default(), Style::default().fg(MUTED)),
+        ]),
         Line::from(vec![key("API quota"), Span::raw(app.rate.clone().unwrap_or_else(|| "checking...".into()))]),
         Line::from(""),
         Line::from(vec![key("Repos"), Span::raw(if app.config.allowed_repos.is_empty() { "all repositories".to_string() } else { app.config.allowed_repos.join(", ") })]),
@@ -732,6 +886,10 @@ fn draw_permissions(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_repos(frame: &mut Frame, app: &App, area: Rect) {
+    if let Some(about) = &app.about {
+        draw_about(frame, area, about);
+        return;
+    }
     let block = panel("Repos - the agent may only touch these (empty = all)");
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -759,6 +917,35 @@ fn draw_repos(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
     frame.render_widget(Paragraph::new(input_lines), input_area);
+}
+
+fn draw_about(frame: &mut Frame, area: Rect, about: &AboutEditor) {
+    let block = panel(&format!("About {}", about.repo));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if about.loading {
+        frame.render_widget(Paragraph::new(Span::styled("loading the current About...", Style::default().fg(MUTED))), inner);
+        return;
+    }
+    let labels = ["Description", "Homepage", "Topics (comma separated)"];
+    let mut lines: Vec<Line> = (0..3)
+        .map(|index| {
+            let active = index == about.active;
+            Line::from(vec![
+                Span::styled(
+                    format!("{:>12}  ", labels[index]),
+                    Style::default().fg(if active { ACCENT } else { MUTED }).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    if active { format!("{}_", about.fields[index]) } else { about.fields[index].clone() },
+                    Style::default().fg(if active { Color::White } else { MUTED }),
+                ),
+            ])
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(hint(&[("Tab", "field"), ("Enter", "save"), ("Esc", "cancel")]));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn draw_activity(frame: &mut Frame, app: &App, area: Rect) {
@@ -835,7 +1022,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let block = panel("Settings");
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let (connection, connection_color) = connection_line(&app.connection);
+    let (connection, connection_detail, connection_color) = connection_line(&app.connection);
     let label = |text: &'static str| Span::styled(format!("{text:<12}"), Style::default().fg(MUTED));
     let section = |text: &'static str| Line::from(Span::styled(text, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
     let key = |text: &'static str| Span::styled(text, Style::default().add_modifier(Modifier::BOLD));
@@ -875,6 +1062,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             Span::raw("  "),
             label("github MCP"),
             Span::styled(connection, Style::default().fg(connection_color)),
+            Span::styled(connection_detail.map(|detail| format!("  {detail}")).unwrap_or_default(), Style::default().fg(MUTED)),
             Span::styled(format!("   {action}"), Style::default().fg(MUTED)),
         ]),
         Line::from(vec![
@@ -916,10 +1104,8 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         let generated = if typed {
             None
         } else {
-            app.totp
-                .as_deref()
-                .and_then(|secret| crate::totp::code(secret, crate::totp::now()).ok())
-                .map(|code| format!("{code} ({}s)", crate::totp::seconds_left(crate::totp::now())))
+            let now = crate::totp::now();
+            app.totp.as_ref().and_then(|key| key.code(now).ok().map(|code| format!("{code} ({}s)", key.seconds_left(now))))
         };
         let what = if typed {
             format!("{text}_")
@@ -933,21 +1119,25 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(what, Style::default().fg(ACCENT)),
             Span::styled("   Esc closes", Style::default().fg(MUTED)),
         ])
-    } else if app.otp.is_some() {
-        // A server is waiting for the code: it is entered here, not in the chat client.
-        Line::from(vec![
-            Span::styled(" GitHub is waiting for a one-time code - press ", Style::default().fg(WARN)),
-            Span::styled("o", Style::default().fg(WARN).add_modifier(Modifier::BOLD)),
-            Span::styled(" to enter it", Style::default().fg(WARN)),
-        ])
+    } else if let Some(request) = &app.otp {
+        // A server is waiting for the code: it is entered here, not in the chat client. The
+        // reason travels with the request, so the user sees what GitHub is asking about.
+        let mut line = vec![Span::styled(" GitHub is waiting for a one-time code", Style::default().fg(WARN))];
+        if !request.reason.is_empty() {
+            line.push(Span::styled(format!(" ({})", request.reason), Style::default().fg(MUTED)));
+        }
+        line.push(Span::styled(" - press ", Style::default().fg(WARN)));
+        line.push(Span::styled("o", Style::default().fg(WARN).add_modifier(Modifier::BOLD)));
+        line.push(Span::styled(" to enter it", Style::default().fg(WARN)));
+        Line::from(line)
     } else if app.input.is_some() {
         hint(&[("Enter", "save"), ("Esc", "cancel")])
     } else {
         match app.tab {
             Tab::Dashboard => hint(&[("Tab", "tabs"), ("1-5", "jump"), ("c", "opencode"), ("r", "refresh"), ("q", "quit")]),
             Tab::Permissions => hint(&[("Up/Down", "select"), ("Space", "toggle"), ("m", "mode"), ("q", "quit")]),
-            Tab::Repos => hint(&[("Up/Down", "select"), ("a", "add"), ("d", "remove"), ("q", "quit")]),
-            Tab::Activity => hint(&[("Tab", "tabs"), ("q", "quit")]),
+            Tab::Repos => hint(&[("Up/Down", "select"), ("a", "add"), ("d", "remove"), ("e", "about"), ("q", "quit")]),
+            Tab::Activity => hint(&[("d", "clear history"), ("Tab", "tabs"), ("q", "quit")]),
             Tab::Running => hint(&[("k", "stop"), ("Tab", "tabs"), ("q", "quit")]),
             Tab::Settings => hint(&[("m", "mode"), ("+/-", "limit"), ("x", "confirm"), ("p", "requests"), ("k", "totp"), ("y", "tray"), ("t", "token"), ("l", "sign out"), ("c", "opencode"), ("q", "quit")]),
         }
@@ -977,6 +1167,8 @@ mod tests {
             activity_at: Instant::now(),
             instances: Vec::new(),
             instances_at: Instant::now(),
+            about: None,
+            about_rx: None,
             otp: None,
             totp: None,
             status: String::new(),
@@ -1036,8 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_one_time_code_is_asked_for_in_the_tui() {
-        let mut app = app_on(Tab::Dashboard, Mode::Standard);
+    fn a_waiting_one_time_code_is_asked_for_in_the_tui() {        let mut app = app_on(Tab::Dashboard, Mode::Standard);
         app.otp = Some(crate::otp::Request { id: "1".into(), at: "now".into(), reason: "test".into() });
         let screen = rendered(&app);
         assert!(screen.contains("one-time code"));
@@ -1045,10 +1236,36 @@ mod tests {
         let screen = rendered(&app);
         assert!(screen.contains("123456"));
         // With a saved TOTP key the code is generated and Enter sends it.
-        app.totp = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
+        app.totp = Some(crate::totp::Key::parse("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").unwrap());
         app.input = Some(InputField { kind: InputKind::Otp, text: String::new() });
         let screen = rendered(&app);
         assert!(screen.contains("press Enter to send"));
+    }
+
+    #[test]
+    fn long_paths_fold_from_the_left() {
+        assert_eq!(elide_path("C:/x/github-mcp.exe"), "C:/x/github-mcp.exe");
+        let long = "D:\\Table\\BackupFile\\Sync\\development\\Projects\\github_mcp\\target\\release\\github-mcp.exe";
+        let elided = elide_path(long);
+        assert!(elided.starts_with('…'));
+        assert!(elided.ends_with("github-mcp.exe"));
+        assert_eq!(elided.chars().count(), 53);
+    }
+
+    #[test]
+    fn the_about_editor_draws_its_fields() {
+        let mut app = app_on(Tab::Repos, Mode::Standard);
+        app.about = Some(AboutEditor {
+            repo: "Terramin/Easy-Github-MCP".into(),
+            fields: ["a description".into(), "https://example.com".into(), "rust, mcp".into()],
+            active: 1,
+            loading: false,
+        });
+        let screen = rendered(&app);
+        assert!(screen.contains("About Terramin/Easy-Github-MCP"));
+        assert!(screen.contains("Description"));
+        assert!(screen.contains("https://example.com_"));
+        assert!(screen.contains("rust, mcp"));
     }
 
     fn css(color: Color, fallback: &str) -> String {

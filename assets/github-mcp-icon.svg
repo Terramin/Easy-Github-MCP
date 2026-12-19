@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ff5fa8"/>
+      <stop offset="1" stop-color="#b81fd0"/>
+    </linearGradient>
+    <linearGradient id="cat" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ff4f9e"/>
+      <stop offset="1" stop-color="#a21cc4"/>
+    </linearGradient>
+  </defs>
+
+  <!-- app icon background -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+
+  <!-- white badge -->
+  <circle cx="256" cy="258" r="168" fill="#ffffff"/>
+
+  <!-- cat head -->
+  <g fill="url(#cat)">
+    <!-- ears -->
+    <path d="M 150 214 L 168 108 L 254 176 Z"/>
+    <path d="M 362 214 L 344 108 L 258 176 Z"/>
+    <!-- face -->
+    <circle cx="256" cy="282" r="104"/>
+  </g>
+
+  <!-- eyes -->
+  <circle cx="220" cy="266" r="15" fill="#ffffff"/>
+  <circle cx="292" cy="266" r="15" fill="#ffffff"/>
+  <!-- nose -->
+  <path d="M 246 300 L 266 300 L 256 312 Z" fill="#ffffff"/>
+
+  <!-- git branch below -->
+  <g stroke="#ffffff" stroke-width="14" stroke-linecap="round" fill="none">
+    <circle cx="196" cy="378" r="10" fill="#ffffff"/>
+    <circle cx="196" cy="418" r="10" fill="#ffffff"/>
+    <circle cx="316" cy="398" r="10" fill="#ffffff"/>
+    <path d="M 196 388 L 196 408"/>
+    <path d="M 206 398 L 296 398"/>
+  </g>
+</svg>

@@ -28,6 +28,15 @@ pub fn record(tool: &str, outcome: &str, detail: &str) {
     }
 }
 
+/// Empties the audit log - the Activity tab's history. Servers keep appending afterwards.
+pub fn clear() -> Result<(), String> {
+    let path = audit_path();
+    if path.exists() {
+        std::fs::write(&path, "").map_err(|error| format!("could not clear {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct AuditEntry {
     pub at: String,

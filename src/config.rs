@@ -68,17 +68,19 @@ pub enum Category {
     Issues,
     Releases,
     Repository,
+    Actions,
     Git,
 }
 
 impl Category {
-    pub const ALL: [Category; 7] = [
+    pub const ALL: [Category; 8] = [
         Category::Account,
         Category::Reading,
         Category::PullRequests,
         Category::Issues,
         Category::Releases,
         Category::Repository,
+        Category::Actions,
         Category::Git,
     ];
 
@@ -90,6 +92,7 @@ impl Category {
             Category::Issues => "Issues",
             Category::Releases => "Releases",
             Category::Repository => "Repository admin",
+            Category::Actions => "CI/CD (Actions)",
             Category::Git => "Git",
         }
     }
@@ -144,6 +147,13 @@ pub const TOOLS: &[ToolSpec] = &[
     tool(Category::Repository, "github_update_repository", Tier::Admin, "change a repository's settings, visibility or archive state", true, true),
     tool(Category::Repository, "github_set_repository_topics", Tier::Write, "replace a repository's topics", false, true),
     tool(Category::Repository, "github_delete_repository", Tier::Admin, "delete a repository", true, true),
+    read(Category::Actions, "github_list_workflows", "list a repository's GitHub Actions workflows"),
+    read(Category::Actions, "github_get_workflow_run", "one workflow run with its jobs"),
+    read(Category::Actions, "github_get_job_logs", "the tail of a job's log"),
+    read(Category::Actions, "github_list_artifacts", "list a repository's workflow artifacts"),
+    tool(Category::Actions, "github_trigger_workflow", Tier::Write, "start a workflow on a branch", false, false),
+    tool(Category::Actions, "github_rerun_workflow", Tier::Write, "rerun a workflow run (optionally only its failed jobs)", false, false),
+    tool(Category::Actions, "github_cancel_workflow_run", Tier::Write, "cancel a running workflow", false, true),
 ];
 
 pub fn tool_spec(name: &str) -> Option<&'static ToolSpec> {

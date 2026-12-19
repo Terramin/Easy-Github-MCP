@@ -54,10 +54,11 @@ on every call, so changes apply to a running agent immediately.
 When GitHub asks for a **two-factor code** in the middle of a call, the TUI is the only place it
 can be entered: the server leaves the question in the config folder, the TUI shows a prompt (`o`
 to enter it) and passes the code back to the waiting call. Save your TOTP key once (`k` in
-Settings - it goes to the OS keychain, never a config file) and Enter in that prompt generates and
-sends the code, no phone needed; without a key, type the code by hand. The server's git children
-are kept non-interactive on purpose (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`), so neither
-git nor the credential manager can open a prompt of its own outside the TUI.
+Settings - it goes to the OS keychain, never a config file; paste either the bare base32 secret or
+a whole `otpauth://` URI, its digits/period are honored, SHA1 only) and Enter in that prompt
+generates and sends the code, no phone needed; without a key, type the code by hand. The server's
+git children are kept non-interactive on purpose (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`),
+so neither git nor the credential manager can open a prompt of its own outside the TUI.
 
 ## Register it in OpenCode
 

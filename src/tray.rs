@@ -61,41 +61,9 @@ fn open_tui() {
 #[cfg(not(windows))]
 fn open_tui() {}
 
-/// Drawn in code - a pink disc with a dark `>_` prompt - so the tray needs no resource file.
+/// GitHub's mark (its favicon's Octocat) on the app's pink instead of its transparent/white
+/// ground - prepared offline into raw RGBA so the tray needs no image decoder.
 fn app_icon() -> Icon {
-    const SIZE: u32 = 32;
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let pink = (244, 114, 182);
-    let ink = (24, 24, 27);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let (fx, fy) = (x as f32, y as f32);
-            let (dx, dy) = (fx - 15.5, fy - 15.5);
-            if dx * dx + dy * dy <= 15.5 * 15.5 {
-                put(&mut pixels, SIZE, x, y, pink);
-            }
-            let chevron = segment_distance(fx, fy, 10.0, 9.5, 18.5, 16.0).min(segment_distance(fx, fy, 18.5, 16.0, 10.0, 22.5));
-            let underscore = segment_distance(fx, fy, 20.0, 22.5, 24.5, 22.5);
-            if chevron.min(underscore) < 1.6 {
-                put(&mut pixels, SIZE, x, y, ink);
-            }
-        }
-    }
-    Icon::from_rgba(pixels, SIZE, SIZE).expect("the icon is well formed")
-}
-
-fn put(pixels: &mut [u8], size: u32, x: u32, y: u32, color: (u8, u8, u8)) {
-    let index = ((y * size + x) * 4) as usize;
-    pixels[index] = color.0;
-    pixels[index + 1] = color.1;
-    pixels[index + 2] = color.2;
-    pixels[index + 3] = 255;
-}
-
-fn segment_distance(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
-    let (dx, dy) = (x2 - x1, y2 - y1);
-    let length = dx * dx + dy * dy;
-    let t = if length == 0.0 { 0.0 } else { (((px - x1) * dx + (py - y1) * dy) / length).clamp(0.0, 1.0) };
-    let (cx, cy) = (x1 + t * dx, y1 + t * dy);
-    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+    const MARK: &[u8] = include_bytes!("../assets/github-mark.rgba");
+    Icon::from_rgba(MARK.to_vec(), 32, 32).expect("the icon is well formed")
 }
