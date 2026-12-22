@@ -28,16 +28,16 @@ jobs:
         include:
           - name: Windows x86_64
             runner: windows-latest
-            asset: github-mcp-windows-x86_64.zip
+            asset: easy-mcp-windows-x86_64.zip
           - name: Windows arm64
             runner: windows-11-arm
-            asset: github-mcp-windows-aarch64.zip
+            asset: easy-mcp-windows-aarch64.zip
           - name: Linux x86_64
             runner: ubuntu-latest
-            asset: github-mcp-linux-x86_64.tar.gz
+            asset: easy-mcp-linux-x86_64.tar.gz
           - name: Linux arm64
             runner: ubuntu-24.04-arm
-            asset: github-mcp-linux-aarch64.tar.gz
+            asset: easy-mcp-linux-aarch64.tar.gz
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -49,14 +49,16 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target\release\github-mcp.exe dist\
+          Copy-Item target\release\easy-mcp.exe dist\
           Copy-Item README.md, LICENSE dist\
+          Copy-Item -Recurse docs dist\docs
           Compress-Archive -Path dist\* -DestinationPath ${{ matrix.asset }}
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist
-          cp target/release/github-mcp README.md LICENSE dist/
+          cp target/release/easy-mcp README.md LICENSE dist/
+          cp -r docs dist/docs
           tar -czf ${{ matrix.asset }} -C dist .
       - name: Upload to the release
         shell: bash

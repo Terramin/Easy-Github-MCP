@@ -10,7 +10,10 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha1::Sha1;
 
-const SERVICE: &str = "github-mcp";
+const SERVICE: &str = "easy-mcp";
+/// Where the key lived before the rename to Easy MCP. Read once, then saved under [`SERVICE`],
+/// so a rename does not lose the two-factor key.
+const LEGACY_SERVICE: &str = "github-mcp";
 const ENTRY: &str = "totp";
 
 type HmacSha1 = Hmac<Sha1>;
@@ -75,8 +78,9 @@ impl Key {
             let value: Value = serde_json::from_str(text).ok()?;
             let key = Key {
                 secret: value.get("secret")?.as_str()?.to_string(),
-                digits: value.get("digits").and_then(Value::as_u64).unwrap_or(6) as u32,
-                period: value.get("period").and_then(Value::as_u64).unwrap_or(PERIOD).max(1),
+                // A damaged keychain value must not overflow the code arithmetic later.
+                digits: value.get("digits").and_then(Value::as_u64).unwrap_or(6).clamp(6, 8) as u32,
+                period: value.get("period").and_then(Value::as_u64).unwrap_or(PERIOD).clamp(10, 120),
             };
             key.code(now()).ok()?;
             Some(key)
@@ -122,12 +126,15 @@ fn parse_otpauth(uri: &str) -> Result<Key, String> {
 
 /// `%XX` escapes in the URI's query (a base32 secret rarely needs any, but the label part can).
 fn percent_decode(text: &str) -> String {
+    // Byte-wise: slicing the &str at a byte offset would panic in the middle of a multi-byte
+    // character (a pasted URI with a non-ASCII label, say).
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&text[index + 1..index + 3], 16) {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            if let Some(byte) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
                 decoded.push(byte);
                 index += 3;
                 continue;
@@ -139,14 +146,33 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&decoded).to_string()
 }
 
-fn entry() -> Result<keyring::Entry, String> {
-    keyring::Entry::new(SERVICE, ENTRY).map_err(|error| format!("no system keychain: {error}"))
+fn entry_in(service: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(service, ENTRY).map_err(|error| format!("no system keychain: {error}"))
 }
 
-/// The stored key, if one was saved.
+fn entry() -> Result<keyring::Entry, String> {
+    entry_in(SERVICE)
+}
+
+/// The stored key, if one was saved - under the current name, or the pre-rename one, which is
+/// moved over on the first read.
 pub fn stored() -> Option<Key> {
-    let text = entry().ok()?.get_password().ok()?;
-    Key::from_stored(&text)
+    if let Ok(entry) = entry() {
+        if let Ok(text) = entry.get_password() {
+            if let Some(key) = Key::from_stored(&text) {
+                return Some(key);
+            }
+        }
+    }
+    let legacy = entry_in(LEGACY_SERVICE).ok()?;
+    let key = Key::from_stored(&legacy.get_password().ok()?)?;
+    if let Ok(entry) = entry() {
+        if entry.set_password(&key.serialized()).is_ok() {
+            // The old entry is gone only once the new one works.
+            let _ = legacy.delete_credential();
+        }
+    }
+    Some(key)
 }
 
 /// Saves a pasted secret or otpauth URI, and hands back what it means.
@@ -157,11 +183,13 @@ pub fn store(input: &str) -> Result<Key, String> {
 }
 
 pub fn forget() -> Result<(), String> {
-    match entry()?.delete_credential() {
-        Ok(()) => Ok(()),
-        Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(format!("could not remove the key: {error}")),
+    for service in [SERVICE, LEGACY_SERVICE] {
+        match entry_in(service)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(error) => return Err(format!("could not remove the key: {error}")),
+        }
     }
+    Ok(())
 }
 
 pub fn now() -> u64 {

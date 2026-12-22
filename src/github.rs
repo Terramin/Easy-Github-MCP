@@ -1,37 +1,37 @@
-//! The GitHub side: the account token, REST calls with retries, and git pushes.
+//! The GitHub side: the account token, REST calls with retries, and uploads.
 //!
 //! The token comes from `GITHUB_TOKEN` / `GH_TOKEN` when set, otherwise from the sign-in git
 //! already keeps (Git Credential Manager on Windows). It is never printed or returned to the agent.
 
-use std::io::Write;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde_json::Value;
 
-/// Attempts per call, counting the first one - transient 5xx and rate-limit windows are retried.
+use crate::git::{quiet_git, run_with_timeout, GIT_LOCAL_TIMEOUT};
+
+/// Attempts per call, counting the first one - rate-limit windows (any method) and transient
+/// 5xx or transport failures (idempotent methods) are retried.
 const MAX_ATTEMPTS: u32 = 3;
 /// Longest a call may wait out a rate-limit window before giving up and saying when it resets.
 const MAX_WAIT: Duration = Duration::from_secs(20);
+/// The largest reply body read into memory. ureq's own 10 MiB limit would fail mid-parse with
+/// an opaque error; this one says what happened.
+const MAX_BODY: u64 = 64 * 1024 * 1024;
+/// A refusal body is only shown truncated anyway, so never read a huge one.
+const MAX_ERROR_BODY: u64 = 64 * 1024;
 
-/// git with its credential helper kept quiet: GCM is told never to open its own window or
-/// browser. Anything interactive - a one-time code, a sign-in - belongs to the TUI, never to a
-/// hidden child process of the MCP server.
-fn quiet_git() -> Command {
-    let mut command = Command::new("git");
-    command.env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never");
-    command
+/// The environment variable holding a token, if one is set: it wins over the stored sign-in,
+/// which is why signing out of the TUI cannot remove it.
+pub fn environment_token_name() -> Option<&'static str> {
+    ["GITHUB_TOKEN", "GH_TOKEN"]
+        .into_iter()
+        .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
 }
 
 /// The account token, from the environment or from `git credential fill`.
 pub fn token() -> Result<String, String> {
-    for name in ["GITHUB_TOKEN", "GH_TOKEN"] {
-        if let Ok(value) = std::env::var(name) {
-            let value = value.trim();
-            if !value.is_empty() {
-                return Ok(value.to_string());
-            }
-        }
+    if let Some(name) = environment_token_name() {
+        return Ok(std::env::var(name).unwrap_or_default().trim().to_string());
     }
     stored_sign_in()
         .map(|(_, password)| password)
@@ -40,15 +40,9 @@ pub fn token() -> Result<String, String> {
 
 /// The username and secret git's credential helper holds for github.com.
 pub fn stored_sign_in() -> Option<(String, String)> {
-    let mut child = quiet_git()
-        .args(["credential", "fill"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    child.stdin.take()?.write_all(b"protocol=https\nhost=github.com\n\n").ok()?;
-    let output = child.wait_with_output().ok()?;
+    let mut command = quiet_git();
+    command.args(["credential", "fill"]);
+    let output = run_with_timeout(command, Some(b"protocol=https\nhost=github.com\n\n"), GIT_LOCAL_TIMEOUT).ok()?;
     let text = String::from_utf8_lossy(&output.stdout).to_string();
     let username = text.lines().find_map(|line| line.strip_prefix("username=").map(str::to_string));
     let password = text.lines().find_map(|line| line.strip_prefix("password=").map(str::to_string));
@@ -66,21 +60,10 @@ pub fn credential(verb: &str, username: &str, password: Option<&str>) -> Result<
         input.push_str(&format!("password={password}\n"));
     }
     input.push('\n');
-    let mut child = quiet_git()
-        .args(["credential", verb])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("could not run git: {error}"))?;
-    child
-        .stdin
-        .take()
-        .ok_or("git has no stdin")?
-        .write_all(input.as_bytes())
-        .map_err(|error| format!("could not talk to git: {error}"))?;
-    let status = child.wait().map_err(|error| format!("git did not finish: {error}"))?;
-    if status.success() {
+    let mut command = quiet_git();
+    command.args(["credential", verb]);
+    let output = run_with_timeout(command, Some(input.as_bytes()), GIT_LOCAL_TIMEOUT)?;
+    if output.status.success() {
         Ok(())
     } else {
         Err(format!("git credential {verb} failed"))
@@ -103,33 +86,29 @@ impl ApiError {
     }
 }
 
-/// A GitHub REST call: retried on 5xx, 429 and rate-limit refusals with the documented backoff,
-/// honoring `retry-after` and `x-ratelimit-remaining`/`-reset` when GitHub sends them.
+/// A GitHub REST call: retried on rate-limit refusals (429, or a 403 with the window empty) with
+/// the documented backoff, honoring `retry-after` and `x-ratelimit-remaining`/`-reset` when
+/// GitHub sends them. A 5xx or a transport error is retried only for an idempotent method.
 pub fn api(token: &str, method: &str, path: &str, payload: Option<Value>) -> Result<Value, String> {
-    with_retries(|otp| perform(token, method, &format!("https://api.github.com{path}"), payload.clone().map(Body::Json), otp))
+    with_retries(|otp| {
+        perform(token, method, &format!("https://api.github.com{path}"), payload.clone().map(Body::Json), otp).and_then(parse_json)
+    })
 }
 
-/// A REST call whose answer is plain text (job logs), not JSON. The log download redirects to a
-/// signed storage URL, which must not receive our Authorization header, so it is never forwarded.
+/// A REST call whose answer is plain text (job logs), not JSON. It follows the same retry policy
+/// as [`api`]. The log download redirects to a signed storage URL on another host, and the
+/// Authorization header is only kept for same-host redirects (see [`perform`]).
 pub fn api_text(token: &str, path: &str) -> Result<String, String> {
     let url = format!("https://api.github.com{path}");
-    let agent = ureq::AgentBuilder::new()
-        .user_agent(concat!("github-mcp/", env!("CARGO_PKG_VERSION")))
-        .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
-        .build();
-    let outcome = agent
-        .get(&url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Accept", "application/vnd.github+json")
-        .set("X-GitHub-Api-Version", "2022-11-28")
-        .call();
-    match outcome {
-        Ok(response) => response.into_string().map_err(|error| format!("GitHub reply unreadable: {error}")),
-        Err(ureq::Error::Status(code, response)) => {
-            let body = response.into_string().unwrap_or_default().replace(token, "***");
-            Err(format!("GitHub API {code}: {}", body.chars().take(300).collect::<String>()))
-        }
-        Err(ureq::Error::Transport(error)) => Err(format!("GitHub unreachable: {error}")),
+    with_retries(|otp| perform(token, "GET", &url, None, otp))
+}
+
+/// A JSON reply, or `Null` for an empty one (204 and the like).
+fn parse_json(text: String) -> Result<Value, ApiError> {
+    if text.trim().is_empty() {
+        Ok(Value::Null)
+    } else {
+        serde_json::from_str(&text).map_err(|error| ApiError::Fatal(format!("GitHub sent invalid JSON: {error}")))
     }
 }
 
@@ -144,9 +123,9 @@ enum Body<'a> {
 }
 
 /// Runs one call until it succeeds, is no longer worth retrying, or asks for a wait longer than
-/// MAX_WAIT - the shared retry policy of the REST calls and the uploads. A call that needs a
-/// two-factor code gets one from the TUI (see otp) and is retried with it.
-fn with_retries(mut call: impl FnMut(Option<&str>) -> Result<Value, ApiError>) -> Result<Value, String> {
+/// MAX_WAIT - the shared retry policy of the REST calls, text downloads and uploads. A call that
+/// needs a two-factor code gets one from the TUI (see otp) and is retried with it.
+fn with_retries<T>(mut call: impl FnMut(Option<&str>) -> Result<T, ApiError>) -> Result<T, String> {
     let mut attempt = 0;
     let mut otp: Option<String> = None;
     let mut otp_asks = 0;
@@ -187,7 +166,9 @@ pub fn upload_release_asset(token: &str, owner: &str, repo: &str, release_id: u6
         "https://uploads.github.com/repos/{owner}/{repo}/releases/{release_id}/assets?name={}",
         encode(name),
     );
-    with_retries(|otp| perform(token, "POST", &url, Some(Body::Bytes { data: &data, content_type }), otp))
+    with_retries(|otp| {
+        perform(token, "POST", &url, Some(Body::Bytes { data: &data, content_type }), otp).and_then(parse_json)
+    })
 }
 
 fn content_type(path: &str) -> &'static str {
@@ -225,9 +206,48 @@ pub fn encode(text: &str) -> String {
     encoded
 }
 
-fn perform(token: &str, method: &str, url: &str, body: Option<Body<'_>>, otp: Option<&str>) -> Result<Value, ApiError> {
+/// Reads a reply body up to `limit` bytes - and no further, so a runaway reply cannot fill
+/// memory. Going over is an explicit error, not a truncated document.
+fn read_capped(response: ureq::Response, limit: u64) -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("GitHub reply unreadable: {error}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("GitHub sent a reply larger than the {limit} byte limit"));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The first `limit` bytes of a refusal body, lossily decoded: GitHub puts its message at the
+/// start, so an oversized body is truncated rather than thrown away.
+fn read_capped_lossy(response: ureq::Response, limit: u64) -> String {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let _ = response.into_reader().take(limit).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The token only ever goes to the host that was asked for it: ureq's default is to drop the
+/// Authorization header on any redirect, and `SameHost` keeps it only where it belongs. The
+/// job-log download redirects to signed storage on another host, so it never sees the token;
+/// an ordinary API redirect within api.github.com may keep it.
+fn perform(
+    token: &str,
+    method: &str,
+    url: &str,
+    body: Option<Body<'_>>,
+    otp: Option<&str>,
+) -> Result<String, ApiError> {
     let agent = ureq::AgentBuilder::new()
-        .user_agent(concat!("github-mcp/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("easy-mcp/", env!("CARGO_PKG_VERSION")))
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(120))
+        .redirect_auth_headers(ureq::RedirectAuthHeaders::SameHost)
         .build();
     let mut request = match method {
         "GET" => agent.get(url),
@@ -249,17 +269,11 @@ fn perform(token: &str, method: &str, url: &str, body: Option<Body<'_>>, otp: Op
         Some(Body::Bytes { data, content_type }) => request.set("Content-Type", content_type).send_bytes(data),
         None => request.call(),
     };
+    // Repeating these changes nothing; POST and PATCH may already have run when the reply was
+    // lost, so a failure there is reported instead of retried.
+    let idempotent = matches!(method, "GET" | "PUT" | "DELETE");
     match outcome {
-        Ok(response) => response
-            .into_string()
-            .map_err(|error| ApiError::Fatal(format!("GitHub reply unreadable: {error}")))
-            .and_then(|text| {
-                if text.trim().is_empty() {
-                    Ok(Value::Null)
-                } else {
-                    serde_json::from_str(&text).map_err(|error| ApiError::Fatal(format!("GitHub sent invalid JSON: {error}")))
-                }
-            }),
+        Ok(response) => read_capped(response, MAX_BODY).map_err(ApiError::Fatal),
         Err(ureq::Error::Status(code, response)) => {
             // GitHub gates some operations behind a one-time code; the TUI asks the user for it.
             if code == 401 && response.header("x-github-otp").is_some() {
@@ -268,18 +282,33 @@ fn perform(token: &str, method: &str, url: &str, body: Option<Body<'_>>, otp: Op
             let after = header_wait(&response);
             let remaining = response.header("x-ratelimit-remaining").map(str::to_string);
             let reset = response.header("x-ratelimit-reset").and_then(|value| value.parse::<u64>().ok());
-            let body = response.into_string().unwrap_or_default();
+            // What the account behind the token would have to change: SAML SSO or permissions.
+            let sso = response.header("x-github-sso").map(str::to_string);
+            let permissions = response.header("x-accepted-github-permissions").map(str::to_string);
+            let body = read_capped_lossy(response, MAX_ERROR_BODY);
             // The body is the useful part of a refusal; never let a token echoed in it through.
             let body = body.replace(token, "***");
             let limited = remaining.as_deref() == Some("0") || body.to_lowercase().contains("rate limit") || body.to_lowercase().contains("abuse");
-            let message = describe(code, &body, remaining.as_deref(), reset, url);
-            if code >= 500 || code == 429 || (code == 403 && limited) {
+            let message = match account_hint(code, sso.as_deref(), permissions.as_deref()) {
+                Some(hint) => format!("{}\n{hint}", describe(code, &body, remaining.as_deref(), reset, url)),
+                None => describe(code, &body, remaining.as_deref(), reset, url),
+            };
+            // A rate-limit refusal did not run the call, so any method may retry it; a 5xx may
+            // have, so only an idempotent one is retried.
+            if code == 429 || (code == 403 && limited) || (code >= 500 && idempotent) {
                 Err(ApiError::Retry { message, after })
             } else {
                 Err(ApiError::Fatal(message))
             }
         }
-        Err(ureq::Error::Transport(error)) => Err(ApiError::Retry { message: format!("GitHub unreachable: {error}"), after: None }),
+        Err(ureq::Error::Transport(error)) => {
+            let message = format!("GitHub unreachable: {error}");
+            if idempotent {
+                Err(ApiError::Retry { message, after: None })
+            } else {
+                Err(ApiError::Fatal(message))
+            }
+        }
     }
 }
 
@@ -322,7 +351,10 @@ fn describe(code: u16, body: &str, remaining: Option<&str>, reset: Option<u64>, 
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| body.chars().take(200).collect());
     match code {
-        401 => "GitHub says the token is not valid (401) - sign in again in the TUI".to_string(),
+        401 => match environment_token_name() {
+            Some(name) => format!("GitHub says the token is not valid (401) - it comes from {name}; replace it there"),
+            None => "GitHub says the token is not valid (401) - sign in again in the TUI".to_string(),
+        },
         // 403 is either a permission problem or a rate limit; the headers say which.
         403 if remaining == Some("0") => format!(
             "GitHub rate limit exhausted until {}{}",
@@ -334,10 +366,41 @@ fn describe(code: u16, body: &str, remaining: Option<&str>, reset: Option<u64>, 
     }
 }
 
+/// What the token's owner can do about a refusal - the account-level hints GitHub sends:
+/// `X-GitHub-SSO` (the organization wants SAML SSO) and `X-Accepted-GitHub-Permissions`.
+fn account_hint(code: u16, sso: Option<&str>, permissions: Option<&str>) -> Option<String> {
+    if code != 403 && code != 404 {
+        return None;
+    }
+    let mut hints: Vec<String> = Vec::new();
+    if let Some(sso) = sso {
+        if let Some(url) = sso.split("url=").nth(1) {
+            hints.push(format!("the organization requires SAML SSO - authorize the token at {url} (the link lasts an hour)"));
+        } else if sso.starts_with("partial-results") {
+            hints.push(format!("some organizations require SAML SSO, so results are partial - authorize the token ({sso})"));
+        } else {
+            hints.push(format!("the organization may require SAML SSO - authorize the token ({sso})"));
+        }
+    }
+    if let Some(permissions) = permissions {
+        hints.push(format!("the token needs: {permissions}"));
+    }
+    if hints.is_empty() {
+        None
+    } else {
+        Some(hints.join("\n"))
+    }
+}
+
+/// The account the token belongs to. `login` is required in both /user responses, so its
+/// absence is a failure worth telling, not an "unknown".
 pub fn whoami() -> Result<String, String> {
     let token = token()?;
     let user = api(&token, "GET", "/user", None)?;
-    Ok(user.get("login").and_then(Value::as_str).unwrap_or("unknown").to_string())
+    user.get("login")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "GitHub did not say which account the token belongs to".to_string())
 }
 
 #[derive(Clone)]
@@ -348,11 +411,12 @@ pub struct RateLimit {
     pub reset: String,
 }
 
-/// The token's core quota. `/rate_limit` itself does not count against it.
+/// The token's core quota. `/rate_limit` itself does not count against it. The documented
+/// place is `resources.core`; the top-level `rate` object is being retired.
 pub fn rate_limit() -> Result<RateLimit, String> {
     let token = token()?;
     let value = api(&token, "GET", "/rate_limit", None)?;
-    let core = value.get("rate").cloned().unwrap_or(Value::Null);
+    let core = value.pointer("/resources/core").cloned().unwrap_or(Value::Null);
     Ok(RateLimit {
         remaining: core.get("remaining").and_then(Value::as_u64).unwrap_or(0),
         limit: core.get("limit").and_then(Value::as_u64).unwrap_or(0),
@@ -360,78 +424,24 @@ pub fn rate_limit() -> Result<RateLimit, String> {
     })
 }
 
-pub fn git_push(directory: &str, remote: Option<&str>, branch: Option<&str>, set_upstream: bool, force_with_lease: bool) -> Result<String, String> {
-    let mut command = quiet_git();
-    command.arg("-C").arg(directory).arg("push");
-    if set_upstream {
-        command.arg("-u");
-    }
-    // Only the guarded form of force: a lease refuses to overwrite work that arrived since our
-    // last fetch, where a plain --force would silently discard it. Plain --force is never passed.
-    if force_with_lease {
-        command.arg("--force-with-lease");
-    }
-    if let Some(remote) = remote {
-        command.arg(remote);
-    }
-    if let Some(branch) = branch {
-        command.arg(branch);
-    }
-    let output = command.output().map_err(|error| format!("could not run git: {error}"))?;
-    let text = strip_url_credentials(
-        format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)).trim(),
-    );
-    if output.status.success() {
-        Ok(format!("git push ok\n{text}"))
-    } else {
-        Err(format!("git push failed\n{text}"))
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Credentials embedded in a URL git echoed back (`https://user:token@host/...`) are masked.
-pub fn strip_url_credentials(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(scheme_end) = rest.find("://") {
-        let (before, after) = rest.split_at(scheme_end + 3);
-        result.push_str(before);
-        match after.find('@') {
-            Some(at) if !after[..at].contains(|c: char| c == '/' || c.is_whitespace()) => {
-                result.push_str("***@");
-                rest = &after[at + 1..];
-            }
-            _ => rest = after,
-        }
-    }
-    result.push_str(rest);
-    result
-}
+    #[test]
+    fn account_hints_come_from_the_headers() {
+        let sso = "required; url=https://github.com/orgs/example/sso?authorization_request=abc";
+        let hint = account_hint(403, Some(sso), Some("contents=read")).expect("a hint");
+        assert!(hint.contains("SAML SSO"));
+        assert!(hint.contains("authorization_request=abc"));
+        assert!(hint.contains("contents=read"));
 
-/// `owner/repo` of a remote, read from the repository itself - the allowlist has to cover a push,
-/// not just the tools that name a repository in their arguments.
-pub fn remote_repo(directory: &str, remote: &str) -> Option<String> {
-    let output = quiet_git()
-        .arg("-C")
-        .arg(directory)
-        .args(["remote", "get-url", remote])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    repo_from_url(String::from_utf8_lossy(&output.stdout).trim())
-}
+        let partial = account_hint(403, Some("partial-results; organizations=1,2"), None).expect("a hint");
+        assert!(partial.contains("partial"));
+        assert!(partial.contains("organizations=1,2"));
 
-/// `owner/repo` out of any github.com URL - https, ssh or scp-like.
-pub fn repo_from_url(url: &str) -> Option<String> {
-    let rest = url.split("github.com").nth(1)?;
-    let rest = rest.trim_start_matches(['/', ':']);
-    let mut parts = rest.split('/');
-    let owner = parts.next()?.trim();
-    let repo = parts.next()?.trim().trim_end_matches(".git");
-    if owner.is_empty() || repo.is_empty() {
-        None
-    } else {
-        Some(format!("{owner}/{repo}"))
+        assert!(account_hint(403, None, None).is_none());
+        // Only the account-level refusals get these hints.
+        assert!(account_hint(401, Some(sso), Some("contents=read")).is_none());
     }
 }
